@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <bpf/btf.h>
+#include <bpf/libbpf.h>
 
 #include "dwarves.h"
 #include "dwarves_emit.h"
@@ -36,6 +38,7 @@ static struct type_emissions emissions;
 static uint64_t addr;
 static char *class_name;
 static char *function_name;
+static const char *base_btf_file;
 
 static struct conf_fprintf conf;
 
@@ -426,7 +429,7 @@ static int cu_function_iterator(struct cu *cu, void *cookie __maybe_unused)
 	return 0;
 }
 
-int elf_symtab__show(char *filename)
+static int elf_symtab__show(char *filename)
 {
 	int fd = open(filename, O_RDONLY), err = -1;
 	if (fd < 0)
@@ -494,7 +497,7 @@ out_close:
 	return err;
 }
 
-int elf_symtabs__show(char *filenames[])
+static int elf_symtabs__show(char *filenames[])
 {
 	int i = 0;
 
@@ -543,6 +546,8 @@ ARGP_PROGRAM_VERSION_HOOK_DEF = dwarves_print_version;
 #define ARGP_symtab		300
 #define ARGP_no_parm_names	301
 #define ARGP_compile		302
+#define ARGP_devel_version	303
+#define ARGP_btf_base		304
 
 static const struct argp_option pfunct__options[] = {
 	{
@@ -583,6 +588,12 @@ static const struct argp_option pfunct__options[] = {
 		.key  = 'F',
 		.arg  = "FORMAT_LIST",
 		.doc  = "List of debugging formats to try"
+	},
+	{
+		.name = "btf_base",
+		.key  = ARGP_btf_base,
+		.arg  = "PATH",
+		.doc  = "Path to the base BTF file for split BTF input",
 	},
 	{
 		.key  = 'g',
@@ -674,6 +685,11 @@ static const struct argp_option pfunct__options[] = {
 		.doc   = "Don't show parameter names",
 	},
 	{
+		.name = "devel_version",
+		.key  = ARGP_devel_version,
+		.doc  = "Print development version with git SHA (e.g., v1.31-189-g437fced33da3393e)",
+	},
+	{
 		.name = NULL,
 	}
 };
@@ -721,6 +737,7 @@ static error_t pfunct__options_parser(int key, char *arg,
 		  conf_load.extra_dbg_info = true;
 		  conf_load.get_addr_info = true;	 break;
 	case ARGP_symtab: symtab_name = arg ?: ".symtab";  break;
+	case ARGP_btf_base: base_btf_file = arg;             break;
 	case ARGP_no_parm_names: conf.no_parm_names = 1; break;
 	case ARGP_compile:
 		  expand_types = true;
@@ -731,6 +748,9 @@ static error_t pfunct__options_parser(int key, char *arg,
 		  if (arg)
 			  function_name = arg;
 		  break;
+	case ARGP_devel_version:
+		  dwarves_print_devel_version(stdout, state);
+		  exit(0);
 	default:  return ARGP_ERR_UNKNOWN;
 	}
 
@@ -770,6 +790,29 @@ int main(int argc, char *argv[])
 	}
 
 	dwarves__resolve_cacheline_size(&conf_load, 0);
+
+	/* Kernel module BTF in sysfs is split against vmlinux BTF. */
+	if (base_btf_file == NULL) {
+		const char *filename = argv[remaining];
+
+		if (filename &&
+		    strstarts(filename, "/sys/kernel/btf/") &&
+		    strstr(filename, "/vmlinux") == NULL)
+			base_btf_file = vmlinux_path__btf_filename();
+	}
+
+	if (base_btf_file) {
+		conf_load.base_btf = btf__parse(base_btf_file, NULL);
+		if (libbpf_get_error(conf_load.base_btf)) {
+			fprintf(stderr, "pfunct: Failed to parse base BTF '%s': %ld\n",
+				base_btf_file, libbpf_get_error(conf_load.base_btf));
+			goto out_dwarves_exit;
+		}
+
+		/* A base BTF is meaningful only when loading BTF input. */
+		if (conf_load.format_path == NULL)
+			conf_load.format_path = "btf";
+	}
 
 	struct cus *cus = cus__new();
 	if (cus == NULL) {
@@ -824,6 +867,8 @@ out_cus_delete:
 	cus__delete(cus);
 	fn_stats__delete_list();
 out_dwarves_exit:
+	btf__free(conf_load.base_btf);
+	conf_load.base_btf = NULL;
 	dwarves__exit();
 out:
 	return rc;
