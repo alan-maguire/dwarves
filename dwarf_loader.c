@@ -4116,6 +4116,51 @@ static bool parameter__apply_true_sig_member(struct parameter *parm, struct cu *
 	return true;
 }
 
+static bool tag__is_aggregate(const struct tag *type)
+{
+	switch (type->tag) {
+	case DW_TAG_structure_type:
+	case DW_TAG_class_type:
+	case DW_TAG_union_type:
+	case DW_TAG_array_type:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool s390x__ret_in_memory(const struct tag *type, const struct cu *cu)
+{
+	if (tag__is_aggregate(type))
+		return true;
+
+	return tag__size(type, cu) > 8;
+}
+
+static bool ftype__ret_in_memory(const struct ftype *ftype, const struct cu *cu)
+{
+	switch (cu->e_machine) {
+	case EM_S390: {
+		struct tag *type;
+
+		if (ftype->tag.type == 0)
+			return false;
+
+		type = tag__strip_typedefs_and_modifiers(&ftype->tag, cu);
+		if (type == NULL)
+			return false;
+		return s390x__ret_in_memory(type, cu);
+	} break;
+	default:
+		return false;
+	}
+}
+
+static int ftype__first_param_reg_idx(const struct ftype *ftype, const struct cu *cu)
+{
+	return ftype__ret_in_memory(ftype, cu) ? 1 : 0;
+}
+
 static bool parameter__reg_in_expected_window(const struct parameter *parm, int reg_idx,
 					      int slots, const struct cu *cu)
 {
@@ -4132,8 +4177,8 @@ static bool parameter__reg_in_expected_window(const struct parameter *parm, int 
 
 static void function__match_clang_parameter_locations(struct ftype *ftype, struct cu *cu)
 {
+	int reg_idx = ftype__first_param_reg_idx(ftype, cu);
 	struct parameter *pos;
-	int reg_idx = 0;
 
 	ftype__for_each_parameter(ftype, pos) {
 		int slots = parameter__abi_slots(pos, cu);
@@ -4161,7 +4206,7 @@ static void function__analyze_parameter_locations(struct function *fn, struct cu
 	bool true_sig_enabled = cu->param_loc_supported && conf->true_signature &&
 				ftype->signature_changed;
 	bool check_locations = !cu->producer_clang || ftype->signature_changed;
-	int reg_idx = 0;
+	int reg_idx = ftype__first_param_reg_idx(ftype, cu);
 
 	if (!check_locations) {
 		/* Producer is clang and the signature was not changed: match
@@ -4520,6 +4565,24 @@ static int cu__resolve_func_ret_types_optimized(struct cu *cu, struct conf_load 
 			continue;
 
 		fn = tag__function(tag);
+
+		/* Set the function return type, it affects the register index associated
+		 * with the first parameter of the function. If the return value is passed
+		 * in memory the index is shifted.
+		 */
+		if (tag->type == 0 && fn->abstract_origin) {
+			struct dwarf_tag *dtag = tag__dwarf(tag);
+			struct dwarf_tag *dfunc;
+
+			dfunc = dwarf_cu__find_tag_by_ref(cu->priv, dtag, abstract_origin);
+			if (dfunc == NULL) {
+				tag__print_abstract_origin_not_found(tag);
+				return -1;
+			}
+
+			tag->type = dtag__tag(dfunc)->type;
+		}
+
 		/* Abstract inline subprograms describe source signatures; their
 		 * concrete locations belong to DW_TAG_inlined_subroutine children.
 		 */
@@ -4547,22 +4610,6 @@ static int cu__resolve_func_ret_types_optimized(struct cu *cu, struct conf_load 
 					fn->proto.unexpected_reg = 1;
 			}
 		}
-
-		if (tag == NULL || tag->type != 0)
-			continue;
-
-		if (!fn->abstract_origin)
-			continue;
-
-		struct dwarf_tag *dtag = tag__dwarf(tag);
-		struct dwarf_tag *dfunc;
-		dfunc = dwarf_cu__find_tag_by_ref(cu->priv, dtag, abstract_origin);
-		if (dfunc == NULL) {
-			tag__print_abstract_origin_not_found(tag);
-			return -1;
-		}
-
-		tag->type = dtag__tag(dfunc)->type;
 	}
 	return 0;
 }
@@ -4882,6 +4929,7 @@ static int cu__set_common(struct cu *cu, struct conf_load *conf,
 	cu->agg_use_two_regs = arch__agg_use_two_regs(&ehdr);
 	cu->arg_align_two_regs = arch__arg_align_two_regs(&ehdr);
 	cu->param_loc_supported = arch__param_loc_supported(&ehdr);
+	cu->e_machine = ehdr.e_machine;
 	arch__set_register_params(&ehdr, cu);
 	return 0;
 }
