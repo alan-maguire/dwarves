@@ -2730,6 +2730,9 @@ static size_t get_elf_section(struct btf_encoder *encoder, uint64_t addr)
 		if (!(encoder->secinfo[i].type == SHT_PROGBITS ||
 		     encoder->secinfo[i].type == SHT_NOBITS))
 			continue;
+		/* Variables are only present in runtime allocated sections. */
+		if (!(encoder->secinfo[i].flags & SHF_ALLOC))
+			continue;
 
 		if (encoder->secinfo[i].addr <= addr &&
 		    (addr - encoder->secinfo[i].addr) < encoder->secinfo[i].sz)
