@@ -11,48 +11,77 @@
 # 	exit 1
 # fi
 
-# Auto-detect and use just-built binaries from build/ directory.
-# When running tests after 'make -C build', automatically use those binaries
-# instead of distro-installed or ~/bin versions, with no PATH setup required.
+# Select the pahole under test, along with the other dwarves tools and the
+# shared libraries that were built with it.
 #
-# Priority:
-#   1) caller explicitly fronted PATH with our build dir - keep it,
-#   2) caller's pahole comes from a build directory - keep it
-#      (e.g. build-coverage/ for coverage runs),
-#   3) no pahole/pahole from system - auto-use build/ if available.
+# PAHOLE, if set, names the pahole binary to test, e.g. one from another
+# build tree or an install (CI sets it to the pahole it installed).
+# Otherwise the tree's build/ is used when it has a pahole, unless pahole on
+# PATH already comes from a build directory (e.g. build-coverage/ for
+# coverage runs) or the caller put build/ first on PATH.
+#
+# The directory of the selected pahole is put first on PATH, so tests that
+# run pahole, pfunct, pdwtags, codiff etc. by name use that build or install.
+# If that directory also holds the shared libdwarves (a build tree), it is
+# put first on LD_LIBRARY_PATH; otherwise LD_LIBRARY_PATH is left as the
+# caller set it, e.g. pointing at an install's library directory.  Putting
+# another tree's build/ first would make the selected pahole load that
+# tree's libdwarves instead of its own, overriding its RUNPATH.
+#
+# PAHOLE is then set to the selected binary's absolute path and exported,
+# so tests can run "$PAHOLE" and the scripts they start see the same choice.
 tests_root=$(cd "$(dirname "$0")" && pwd)
-build_dir="$tests_root/../build"
+build_dir=$(cd "$tests_root/.." && pwd)/build
 
-case ":$PATH:" in
-	*":$build_dir:"*)
-		# Caller already has our build dir fronting PATH, keep it
-		;;
-	*)
-	pahole_path=$(command -v pahole 2>/dev/null)
-	if [ -n "$pahole_path" ]; then
-		pahole_dir=$(dirname "$pahole_path")
-		# If pahole is from build/ or build-*/, don't override (coverage uses build-coverage/)
-		case "$pahole_dir" in
-			*/build|*/build-*)
-				# Already using a build directory, don't override
-				;;
-			*)
-				# pahole from system/other location, use our build/
-				if [ -d "$build_dir" ] && [ -x "$build_dir/pahole" ]; then
-					export PATH="$build_dir:$PATH"
-					export LD_LIBRARY_PATH="$build_dir:${LD_LIBRARY_PATH}"
-				fi
-				;;
+select_pahole()
+{
+	if [ -n "$PAHOLE" ]; then
+		case "$PAHOLE" in
+		*/*)	;;
+		*)	PAHOLE=$(command -v "$PAHOLE") ;;
 		esac
+		if [ ! -x "$PAHOLE" ] || [ "$(basename "$PAHOLE")" != pahole ]; then
+			echo "PAHOLE=$PAHOLE: must be an executable named pahole" >&2
+			exit 1
+		fi
 	else
-		# No pahole in PATH, use build/ if available
-		if [ -d "$build_dir" ] && [ -x "$build_dir/pahole" ]; then
-			export PATH="$build_dir:$PATH"
-			export LD_LIBRARY_PATH="$build_dir:${LD_LIBRARY_PATH}"
+		PAHOLE=$(command -v pahole 2>/dev/null)
+		select_use_build_dir=true
+		case ":$PATH:" in
+		*":$build_dir:"*) select_use_build_dir=false ;;
+		esac
+		case "$(dirname "${PAHOLE:-.}")" in
+		*/build|*/build-*) select_use_build_dir=false ;;
+		esac
+		if $select_use_build_dir && [ -x "$build_dir/pahole" ]; then
+			PAHOLE="$build_dir/pahole"
+		fi
+		if [ -z "$PAHOLE" ]; then
+			# Nothing to select; tests/tests reports this.
+			return
 		fi
 	fi
-	;;
-esac
+
+	select_pahole_dir=$(cd "$(dirname "$PAHOLE")" && pwd)
+	PAHOLE="$select_pahole_dir/pahole"
+
+	case ":$PATH" in
+	":$select_pahole_dir:"*) ;;
+	*) PATH="$select_pahole_dir${PATH:+:$PATH}" ;;
+	esac
+
+	if [ -e "$select_pahole_dir/libdwarves.so.1" ]; then
+		case ":$LD_LIBRARY_PATH" in
+		":$select_pahole_dir:"*|":$select_pahole_dir") ;;
+		*) LD_LIBRARY_PATH="$select_pahole_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+		esac
+		export LD_LIBRARY_PATH
+	fi
+
+	export PATH PAHOLE
+}
+
+select_pahole
 
 check_color_support()
 {

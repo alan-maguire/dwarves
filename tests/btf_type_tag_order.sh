@@ -14,7 +14,6 @@ title_log "Check BTF type tag order."
 
 GCC=${GCC:-gcc}
 CLANG=${CLANG:-clang}
-PAHOLE=${PAHOLE:-pahole}
 BPFTOOL=${BPFTOOL:-bpftool}
 
 if ! command -v "$BPFTOOL" > /dev/null; then

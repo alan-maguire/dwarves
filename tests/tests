@@ -20,6 +20,9 @@ Options:
   TEST_NUMBERS         Optional space-separated test numbers to run (e.g., 16 23 57)
 
 Environment variables:
+  PAHOLE               pahole binary to test (default: build/pahole); the other
+                       tools are taken from its directory, and its libraries from
+                       there too if it is a build tree with shared libdwarves
   VMLINUX              Path to vmlinux file (alternative to --vmlinux)
   VERBOSE              Enable verbose test output (alternative to --verbose)
   DUMP_ARTIFACTS       Enable artifact dumping (alternative to --dump-artifacts)
@@ -45,6 +48,7 @@ Examples:
   $0 -v 48                              # Run test 48 with verbose output on failure
   $0 -v --dump-artifacts 48             # Verbose + dump .o/.so files from test 48
   $0 --vmlinux /boot/vmlinux-6.11.0     # Run all with specific vmlinux
+  PAHOLE=/tmp/old/build/pahole $0       # Test another build of pahole
   VMLINUX=/boot/vmlinux-6.11.0 $0 16    # Run test 16 with vmlinux
   PERF_BIN=/tmp/build/perf/perf $0      # Use pre-built perf binary
   PERF_SRC_DIR=/usr/src/linux $0        # Build perf from local kernel source
@@ -101,6 +105,12 @@ while [ $# -gt 0 ]; do
 done
 
 tests_dir=$(dirname "$0")
+
+# Select the pahole under test (PAHOLE, else build/) before changing
+# directory, so that a relative PAHOLE is resolved against the caller's
+# directory.  The choice is exported to the tests.
+. "$tests_dir/test_lib.sh"
+
 cd "$tests_dir"
 
 # Create master test directory for all test artifacts
@@ -110,15 +120,14 @@ test_master_dir="/tmp/pahole-tests"
 mkdir -p "$test_master_dir" || exit 1
 
 # Show version of tools being tested (for debugging test output)
-# NOTE: tests/tests expects the build directory to be at the front of PATH
-# See AGENTS.md for requirements when calling tests/tests
 echo "Testing pahole version:"
-if command -v pahole >/dev/null 2>&1; then
-	pahole --devel_version 2>&1 | sed 's/^/  /'
+if [ -n "$PAHOLE" ]; then
+	echo "  $PAHOLE"
+	"$PAHOLE" --devel_version 2>&1 | sed 's/^/  /'
 else
-	echo "  ERROR: pahole not found in PATH"
-	echo "  Ensure the build directory is at the front of PATH before running tests"
-	echo "  Example: export PATH=\$(pwd)/build:\$PATH"
+	echo "  ERROR: no pahole found"
+	echo "  Build it in build/, or set PAHOLE to the pahole binary to test"
+	echo "  Example: PAHOLE=/path/to/build/pahole $0"
 	exit 1
 fi
 echo ""

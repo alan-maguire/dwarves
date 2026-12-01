@@ -9,9 +9,9 @@ VMLINUX=${GITHUB_WORKSPACE}/.kernel/vmlinux
 SELFTESTS=${GITHUB_WORKSPACE}/tests
 cd $SELFTESTS
 export PATH=${GITHUB_WORKSPACE}/install/usr/local/bin:${GITHUB_WORKSPACE}/install/usr/local/sbin:${PATH}
+export PAHOLE=${GITHUB_WORKSPACE}/install/usr/local/bin/pahole
 export LLVM_OBJCOPY=objcopy
-which pahole
-pahole --version
+$PAHOLE --version
 bpftool --version
 vmlinux=$VMLINUX ./tests ${SELFTEST_JOBS:+-j $SELFTEST_JOBS}
 
