@@ -2788,6 +2788,19 @@ bool variable_in_sec(struct btf_encoder *encoder, const char *name, size_t shndx
 	return false;
 }
 
+static bool variable_has_composite_location(const struct variable *var)
+{
+	const struct location *loc = &var->location;
+
+	for (size_t i = 0; i < loc->exprlen; i++) {
+		if (loc->expr[i].atom == DW_OP_piece ||
+		    loc->expr[i].atom == DW_OP_bit_piece)
+			return true;
+	}
+
+	return false;
+}
+
 static int btf_encoder__encode_cu_variables(struct btf_encoder *encoder)
 {
 	struct cu *cu = encoder->cu;
@@ -2832,6 +2845,10 @@ static int btf_encoder__encode_cu_variables(struct btf_encoder *encoder)
 		 *   e.g. function static variables
 		 */
 		if (!var->top_level || var->artificial || var->scope != VSCOPE_GLOBAL)
+			continue;
+
+		/* BTF cannot describe composite variable locations */
+		if (variable_has_composite_location(var))
 			continue;
 
 		/* addr has to be recorded before we follow spec */

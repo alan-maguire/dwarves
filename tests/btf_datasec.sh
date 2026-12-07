@@ -6,6 +6,7 @@
 # btf_encoder__add_var() and btf_encoder__add_datasec() in btf_encoder.c,
 # exercised through --btf_features=global_var on a small linked binary
 # and a relocatable object with overlapping non-allocated sections.
+# Also check that variables with composite DWARF locations are omitted.
 #
 # External globals and statics must each produce a BTF_KIND_VAR entry with
 # the correct linkage, and their ELF section must appear as a
@@ -172,5 +173,84 @@ else
 	info_log "DATASEC VAR references: skipped (old bpftool format)"
 fi
 info_log "Relocatable object ignores non-allocated sections: ok"
+
+CLANG=${CLANG:-clang}
+if ! command -v "$CLANG" > /dev/null 2>&1 ||
+   ! command -v readelf > /dev/null 2>&1; then
+	info_log "Composite DWARF location: skipped (requires Clang and readelf)"
+	test_pass
+fi
+
+# Give Clang two independently used fields and a member it can drop.
+# The aggregate's address never escapes.
+cat > "$src" << 'EOF'
+static struct {
+	unsigned int seq;
+	unsigned long unused;
+	unsigned int mode;
+} split_state;
+
+void update(unsigned int mode)
+{
+	split_state.seq++;
+	split_state.mode = mode;
+}
+
+unsigned int get_seq(void)
+{
+	return split_state.seq;
+}
+
+unsigned int get_mode(void)
+{
+	return split_state.mode;
+}
+
+unsigned int ordinary_state;
+EOF
+
+bin="$outdir/btf_datasec_split.so"
+btf="$outdir/btf_datasec_split.btf"
+if ! "$CLANG" -g -gdwarf-5 -O2 -fPIC -shared -o "$bin" "$src"; then
+	error_log "FAIL: split variable fixture compilation failed"
+	test_fail
+fi
+
+if ! dwarf=$(LC_ALL=C readelf --debug-dump=info --wide "$bin"); then
+	error_log "FAIL: could not read split variable fixture DWARF"
+	test_fail
+fi
+
+# Only check BTF when the compiler actually emitted a composite location
+# for split_state.
+if ! printf '%s\n' "$dwarf" | awk '
+	/Abbrev Number:/ { named = piece = 0 }
+	/DW_AT_name.*: split_state$/ { named = 1 }
+	/DW_AT_location.*DW_OP_piece/ { piece = 1 }
+	named && piece { found = 1 }
+	END { exit !found }
+'; then
+	info_log "Composite DWARF location: skipped (Clang did not split split_state)"
+	test_pass
+fi
+
+if ! pahole --btf_features=global_var --btf_encode_detached="$btf" "$bin"; then
+	error_log "FAIL: split variable fixture BTF encoding failed"
+	test_fail
+fi
+
+if ! dump=$(bpftool btf dump file "$btf"); then
+	error_log "FAIL: could not dump split variable fixture BTF"
+	test_fail
+fi
+if printf '%s\n' "$dump" | grep -q "VAR 'split_state'"; then
+	error_log "FAIL: variable with a composite DWARF location was encoded"
+	test_fail
+fi
+if ! printf '%s\n' "$dump" | grep -q "VAR 'ordinary_state'"; then
+	error_log "FAIL: BTF_KIND_VAR 'ordinary_state' not found"
+	test_fail
+fi
+info_log "Composite DWARF location omitted: ok"
 
 test_pass
