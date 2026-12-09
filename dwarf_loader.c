@@ -2144,6 +2144,13 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 			break;
 		case DW_OP_entry_value:
 		case DW_OP_GNU_entry_value:
+			/*
+			 * This is the value the register had on entry to the
+			 * enclosing function; at an inline site the register
+			 * need not hold it any more.
+			 */
+			if (site_addr)
+				break;
 			if (dwarf_getlocation_attr(attr, expr, &entry_attr) == 0 &&
 			    dwarf_getlocation(&entry_attr, &entry_ops, &entry_len) == 0 &&
 			    entry_len == 1 && dwarf_op__is_reg(entry_ops->atom))
