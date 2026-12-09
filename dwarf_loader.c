@@ -192,6 +192,12 @@ struct dwarf_cu {
 	uint32_t  nr_excluded_cus;
 	Dwarf	  *dw;
 	struct conf_load *conf;
+	/*
+	 * Innermost concrete DW_TAG_subprogram being loaded: the function
+	 * that inline expansions nested in it have been inlined into.
+	 */
+	Dwarf_Die subprog;
+	bool	  in_subprog;
 };
 
 static int dwarf_cu__init(struct dwarf_cu *dcu, struct cu *cu)
@@ -2024,6 +2030,18 @@ static void parameter__multi_exprs(Dwarf_Op *expr, bool selected, struct cu *cu,
 }
 
 /*
+ * Is @addr the entry of the concrete subprogram being loaded?  Called with
+ * libdw__lock held.
+ */
+static bool dwarf_cu__is_subprog_entry(struct dwarf_cu *dcu, Dwarf_Addr addr)
+{
+	Dwarf_Addr entry;
+
+	return dcu->in_subprog && dwarf_entrypc(&dcu->subprog, &entry) == 0 &&
+	       entry == addr;
+}
+
+/*
  * Does a location list entry [@start, @end) hold at @addr?  An empty range
  * at @addr is valid between two location views there; views do not change
  * the machine state, so such an entry holds at @addr as well.
@@ -2144,6 +2162,13 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 			break;
 		case DW_OP_entry_value:
 		case DW_OP_GNU_entry_value:
+			/*
+			 * This is the value the register had on entry to the
+			 * enclosing function; at an inline site elsewhere the
+			 * register need not hold it any more.
+			 */
+			if (site_addr && !dwarf_cu__is_subprog_entry(cu->priv, site_addr))
+				break;
 			if (dwarf_getlocation_attr(attr, expr, &entry_attr) == 0 &&
 			    dwarf_getlocation(&entry_attr, &entry_ops, &entry_len) == 0 &&
 			    entry_len == 1 && dwarf_op__is_reg(entry_ops->atom))
@@ -3488,10 +3513,20 @@ static struct tag *die__create_new_function(Dwarf_Die *die, struct cu *cu, struc
 		/* For clang, we determine if function signature changes via DW_AT_calling_convention
 		 * set to DW_CC_nocall.
 		 */
+		struct dwarf_cu *dcu = cu->priv;
+		Dwarf_Die saved_subprog = dcu->subprog;
+		bool saved_in_subprog = dcu->in_subprog;
+		int err;
+
 		if (cu->producer_clang)
 			function->proto.signature_changed = function__signature_changed(function, die);
 
-		if (die__process_function(die, &function->proto, &function->lexblock, cu, conf) != 0) {
+		dcu->subprog = *die;
+		dcu->in_subprog = true;
+		err = die__process_function(die, &function->proto, &function->lexblock, cu, conf);
+		dcu->subprog = saved_subprog;
+		dcu->in_subprog = saved_in_subprog;
+		if (err != 0) {
 			function__delete(function, cu);
 			function = NULL;
 		}
