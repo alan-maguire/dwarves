@@ -875,6 +875,7 @@ struct inline_expansion {
 	size_t		 size;
 	uint64_t	 high_pc;
 	uint64_t	 site_addr;	/* where execution enters the inline */
+	bool		 site_is_entry;	/* site_addr is DW_AT_entry_pc */
 	struct list_head parms;
 	struct function	 *function;
 	uint16_t	 nr_parms;

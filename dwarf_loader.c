@@ -1768,6 +1768,64 @@ static bool dwarf_expr__has_stack_value(Dwarf_Op *expr, size_t exprlen)
 	return false;
 }
 
+/*
+ * Does the DW_OP_convert @op leave the low @size bytes of the value it
+ * converts unchanged?  An integer conversion does when its type is at least
+ * that wide; the generic type, operand 0, is an address-sized integer.
+ */
+static bool dwarf_op__convert_keeps_value(Dwarf_Attribute *attr, Dwarf_Op *op,
+					  uint8_t size, uint8_t addr_size)
+{
+	Dwarf_Word encoding;
+	Dwarf_Attribute enc;
+	Dwarf_Die type;
+
+	if (op->atom != DW_OP_convert && op->atom != DW_OP_GNU_convert)
+		return false;
+	if (op->number == 0)
+		return size <= addr_size;
+	if (dwarf_getlocation_die(attr, op, &type) != 0 ||
+	    dwarf_formudata(dwarf_attr(&type, DW_AT_encoding, &enc), &encoding) != 0)
+		return false;
+	switch (encoding) {
+	case DW_ATE_boolean:
+	case DW_ATE_signed:
+	case DW_ATE_signed_char:
+	case DW_ATE_unsigned:
+	case DW_ATE_unsigned_char:
+		return dwarf_bytesize(&type) >= size;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Is the expression a value of @size bytes held whole in two registers: one
+ * address-sized piece in the first, the rest in the second?
+ */
+static bool dwarf_expr__is_reg_pair(Dwarf_Op *expr, size_t exprlen,
+				    uint16_t size, uint8_t addr_size)
+{
+	return exprlen == 4 && size > addr_size && size <= 2 * addr_size &&
+	       dwarf_op__is_reg(expr[0].atom) && expr[1].atom == DW_OP_piece &&
+	       expr[1].number == addr_size &&
+	       dwarf_op__is_reg(expr[2].atom) && expr[3].atom == DW_OP_piece &&
+	       expr[1].number + expr[3].number == size;
+}
+
+/* Is the last operation the only piece, and does it hold all @size bytes? */
+static bool dwarf_expr__is_whole_piece(Dwarf_Op *expr, size_t exprlen, uint8_t size)
+{
+	if (exprlen < 2 || !size || expr[exprlen - 1].atom != DW_OP_piece ||
+	    expr[exprlen - 1].number < size)
+		return false;
+	for (size_t i = 0; i < exprlen - 1; i++) {
+		if (expr[i].atom == DW_OP_piece || expr[i].atom == DW_OP_bit_piece)
+			return false;
+	}
+	return true;
+}
+
 static uint8_t parameter__loc_size(const struct parameter *parm, const struct cu *cu)
 {
 	uint16_t size = parm->type_byte_size ?: cu->addr_size;
@@ -2128,7 +2186,8 @@ static bool dwarf_cu__frame_base_at(struct dwarf_cu *dcu, Dwarf_Addr pc,
  */
 static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *conf,
 				       struct cu *cu, Dwarf_Die *die,
-				       struct parameter *parm, Dwarf_Addr site_addr)
+				       struct parameter *parm, Dwarf_Addr site_addr,
+				       bool site_is_entry)
 {
 	Dwarf_Addr base, start, end;
 	Dwarf_Op *expr, *entry_ops;
@@ -2156,6 +2215,11 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 		if (exprlen == 0)
 			continue;
 
+		size = parameter__loc_size(parm, cu);
+		/* A single piece that holds all of an inline parameter is it. */
+		if (site_addr && dwarf_expr__is_whole_piece(expr, exprlen, size))
+			exprlen--;
+
 		/*
 		 * Expressions can have form
 		 * DW_OP_fbreg -40, DW_OP_stack_value ; or
@@ -2170,21 +2234,64 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 		had_stack_value = expr[exprlen - 1].atom == DW_OP_stack_value;
 		if (had_stack_value)
 			exprlen--;
+		/*
+		 * Conversions of the value that keep the bytes of an inline
+		 * parameter, e.g. clang's DW_OP_breg0 0, DW_OP_convert u64,
+		 * DW_OP_convert u32, DW_OP_stack_value for an int held in
+		 * rax, do not change it.
+		 */
+		while (site_addr && had_stack_value && exprlen > 1 &&
+		       dwarf_op__convert_keeps_value(attr, &expr[exprlen - 1],
+						     size, cu->addr_size))
+			exprlen--;
 		if (exprlen > 0) {
 			had_deref = expr[exprlen - 1].atom == DW_OP_deref ||
 				    expr[exprlen - 1].atom == DW_OP_deref_size;
 			if (had_deref)
 				exprlen--;
 		}
+		/*
+		 * Without DW_OP_stack_value the expression computes the
+		 * address of the value: after an explicit DW_OP_deref, e.g.
+		 * DW_OP_breg5 0, DW_OP_deref for a value at *(rdi), reading
+		 * it takes two loads, which an inline site location cannot
+		 * describe.
+		 */
+		if (site_addr && had_deref && !had_stack_value)
+			continue;
+		/*
+		 * A single expression, e.g. DW_OP_fbreg 16 for a struct in a
+		 * stack slot, claims to hold over the whole inline.  When the
+		 * site is only the lowest address of the inline, not its
+		 * DW_AT_entry_pc, the slot may not be written yet there: clang
+		 * can hoist an instruction of the inline above the stores of
+		 * its arguments.  Do not read such a parameter from memory.
+		 */
+		if (site_addr && !site_is_entry && start == 0 && end == (Dwarf_Addr)-1 &&
+		    exprlen == 1 && (had_deref || !had_stack_value) &&
+		    (expr->atom == DW_OP_fbreg ||
+		     (expr->atom >= DW_OP_breg0 && expr->atom <= DW_OP_breg31)))
+			continue;
 		if (exprlen == 0)
 			continue;
 
 		if (exprlen != 1) {
-			parameter__multi_exprs(expr, selected, cu, exprlen, parm);
+			/*
+			 * Function parameters take the registers they are
+			 * passed in from the pieces of such an expression.  At
+			 * an inline site that only locates a value held whole
+			 * in a register pair; otherwise the expression computes
+			 * the value, or holds only some of it.
+			 */
+			if (!site_addr)
+				parameter__multi_exprs(expr, selected, cu, exprlen, parm);
+			else if (dwarf_expr__is_reg_pair(expr, exprlen,
+							 parm->type_byte_size,
+							 cu->addr_size))
+				parameter__record_loc_reg_pair(parm, expr[0].atom,
+							       expr[2].atom);
 			continue;
 		}
-
-		size = parameter__loc_size(parm, cu);
 
 		switch (expr->atom) {
 		case DW_OP_reg0 ... DW_OP_reg31:
@@ -2244,6 +2351,14 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 							    false);
 			break;
 		case DW_OP_addr:
+			/*
+			 * Only DW_OP_addr X, DW_OP_stack_value has the value X.
+			 * Without DW_OP_stack_value, or after DW_OP_deref, the
+			 * value is stored at X, which takes a load that an
+			 * inline site location cannot describe.
+			 */
+			if (site_addr && (!had_stack_value || had_deref))
+				break;
 			if (selected)
 				parameter__record_loc_const(parm, expr->number, cu->addr_size,
 							    false, true);
@@ -2271,7 +2386,8 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 
 static struct parameter *parameter__new(Dwarf_Die *die, struct cu *cu, struct conf_load *conf,
 					struct ftype *ftype, int param_idx,
-					bool decode_location, Dwarf_Addr site_addr)
+					bool decode_location, Dwarf_Addr site_addr,
+					bool site_is_entry)
 {
 	struct parameter *parm = tag__alloc(cu, sizeof(*parm));
 
@@ -2328,7 +2444,8 @@ static struct parameter *parameter__new(Dwarf_Die *die, struct cu *cu, struct co
 			parameter__record_attr_const_value(&attr, cu, parm);
 		parm->has_loc = dwarf_attr(die, DW_AT_location, &attr) != NULL;
 		if (parm->has_loc)
-			parameter__decode_location(&attr, conf, cu, die, parm, site_addr);
+			parameter__decode_location(&attr, conf, cu, die, parm, site_addr,
+						   site_is_entry);
 	}
 
 	return parm;
@@ -2348,7 +2465,7 @@ static int formal_parameter_pack__load_params(struct formal_parameter_pack *pack
 			continue;
 		}
 
-		struct parameter *param = parameter__new(die, cu, conf, NULL, -1, false, 0);
+		struct parameter *param = parameter__new(die, cu, conf, NULL, -1, false, 0, false);
 
 		if (param == NULL)
 			return -1;
@@ -2389,17 +2506,20 @@ static struct formal_parameter_pack *formal_parameter_pack__new(Dwarf_Die *die, 
  * emits for an inline entered between instructions of the caller, and
  * otherwise fall back to the start address.
  */
-static uint64_t inline_expansion__entry_addr(const struct inline_expansion *exp,
+static uint64_t inline_expansion__entry_addr(struct inline_expansion *exp,
 					     Dwarf_Die *die)
 {
 	Dwarf_Addr entry, base, start, end;
 	ptrdiff_t offset = 0;
 
+	exp->site_is_entry = false;
 	if (!dwarf_hasattr(die, DW_AT_entry_pc) || dwarf_entrypc(die, &entry) != 0)
 		return exp->ip.addr;
 	while ((offset = dwarf_ranges(die, offset, &base, &start, &end)) > 0) {
-		if ((start <= entry && entry < end) || entry == start)
+		if ((start <= entry && entry < end) || entry == start) {
+			exp->site_is_entry = true;
 			return entry;
+		}
 	}
 	return exp->ip.addr;
 }
@@ -2428,6 +2548,7 @@ static struct inline_expansion *inline_expansion__new(Dwarf_Die *die, struct cu 
 		exp->ip.addr = 0;
 		exp->high_pc = 0;
 		exp->site_addr = 0;
+		exp->site_is_entry = false;
 		exp->nr_parms = 0;
 		INIT_LIST_HEAD(&exp->parms);
 
@@ -2975,7 +3096,8 @@ static struct tag *die__create_new_parameter(Dwarf_Die *die,
 {
 	struct parameter *parm = parameter__new(die, cu, conf, ftype, param_idx,
 					       ftype != NULL || exp != NULL,
-					       exp != NULL ? exp->site_addr : 0);
+					       exp != NULL ? exp->site_addr : 0,
+					       exp != NULL && exp->site_is_entry);
 
 	if (parm == NULL)
 		return NULL;
