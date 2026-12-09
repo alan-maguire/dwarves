@@ -874,6 +874,7 @@ struct inline_expansion {
 	const char	 *name;
 	size_t		 size;
 	uint64_t	 high_pc;
+	uint64_t	 site_addr;	/* where execution enters the inline */
 	struct list_head parms;
 	struct function	 *function;
 	uint16_t	 nr_parms;
