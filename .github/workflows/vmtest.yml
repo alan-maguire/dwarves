@@ -72,6 +72,14 @@ jobs:
           LTO: ${{ inputs.lto }}
         run: .github/scripts/build-kernel.sh
 
+      # btf_inline_accuracy.sh checks inline site locations with gdb's
+      # Python support, and skips without it.
+      - name: Install gdb
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb
+
       - name: Run selftests
         shell: bash
         env:
