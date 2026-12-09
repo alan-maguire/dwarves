@@ -192,6 +192,12 @@ struct dwarf_cu {
 	uint32_t  nr_excluded_cus;
 	Dwarf	  *dw;
 	struct conf_load *conf;
+	/*
+	 * Innermost concrete DW_TAG_subprogram being loaded: the function
+	 * that inline expansions nested in it have been inlined into.
+	 */
+	Dwarf_Die subprog;
+	bool	  in_subprog;
 };
 
 static int dwarf_cu__init(struct dwarf_cu *dcu, struct cu *cu)
@@ -2034,6 +2040,85 @@ static bool dwarf_loc__covers(Dwarf_Addr start, Dwarf_Addr end, Dwarf_Addr addr)
 }
 
 /*
+ * Decode a single-op "register + offset" DWARF expression, as used for both
+ * DW_AT_frame_base and CFA rules.  @reg is a DWARF register number.
+ */
+static bool dwarf_op__reg_offset(const Dwarf_Op *op, unsigned int *reg, int64_t *offset)
+{
+	switch (op->atom) {
+	case DW_OP_reg0 ... DW_OP_reg31:
+		*reg = op->atom - DW_OP_reg0;
+		*offset = 0;
+		return true;
+	case DW_OP_regx:
+		*reg = op->number;
+		*offset = 0;
+		return true;
+	case DW_OP_breg0 ... DW_OP_breg31:
+		*reg = op->atom - DW_OP_breg0;
+		*offset = dwarf_op__snumber(op);
+		return true;
+	case DW_OP_bregx:
+		*reg = op->number;
+		*offset = (int64_t)(Dwarf_Sword)op->number2;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Return the CFA at DWARF address @pc as register + offset, from the CFI
+ * of the module the CU belongs to.  Called with libdw__lock held.
+ */
+static bool cu__cfa_at(struct cu *cu, Dwarf_Addr pc, unsigned int *reg, int64_t *offset)
+{
+	Dwarf_Addr dw_bias, cfi_bias;
+	Dwarf_Frame *frame;
+	Dwarf_CFI *cfi;
+	Dwarf_Op *ops;
+	GElf_Ehdr ehdr;
+	size_t nops;
+	bool ret = false;
+
+	if (cu->dwfl == NULL || dwfl_module_getdwarf(cu->dwfl, &dw_bias) == NULL)
+		return false;
+	/* dwfl applies ET_REL relocations to .debug_frame like other debug sections. */
+	cfi = dwfl_module_dwarf_cfi(cu->dwfl, &cfi_bias);
+	/* .eh_frame is SHF_ALLOC, so its ET_REL FDE addresses are not relocated. */
+	if (cfi == NULL && cu->elf && gelf_getehdr(cu->elf, &ehdr) && ehdr.e_type != ET_REL)
+		cfi = dwfl_module_eh_cfi(cu->dwfl, &cfi_bias);
+	if (cfi == NULL)
+		return false;
+
+	if (dwarf_cfi_addrframe(cfi, pc + dw_bias - cfi_bias, &frame) != 0)
+		return false;
+	if (dwarf_frame_cfa(frame, &ops, &nops) == 0 && nops == 1)
+		ret = dwarf_op__reg_offset(&ops[0], reg, offset);
+	free(frame);
+	return ret;
+}
+
+/*
+ * Evaluate the frame base of the subprogram enclosing an inline site at
+ * DWARF address @pc as register + offset.  Called with libdw__lock held.
+ */
+static bool dwarf_cu__frame_base_at(struct dwarf_cu *dcu, Dwarf_Addr pc,
+				    unsigned int *reg, int64_t *offset)
+{
+	Dwarf_Attribute attr;
+	Dwarf_Op *ops;
+	size_t nops;
+
+	if (!dcu->in_subprog ||
+	    dwarf_attr(&dcu->subprog, DW_AT_frame_base, &attr) == NULL ||
+	    dwarf_getlocation_addr(&attr, pc, &ops, &nops, 1) != 1 || nops != 1)
+		return false;
+	if (ops[0].atom == DW_OP_call_frame_cfa)
+		return cu__cfa_at(dcu->cu, pc, reg, offset);
+	return dwarf_op__reg_offset(&ops[0], reg, offset);
+}
+
+/*
  * Decode the location of @parm.  For a function parameter (@site_addr 0)
  * the first location list entry approximates the location at entry, and
  * pieces are accumulated over all entries.  For a parameter of an inline
@@ -2115,6 +2200,27 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 							  size);
 			break;
 		case DW_OP_fbreg:
+			/*
+			 * DW_OP_fbreg is relative to the frame base of the
+			 * enclosing subprogram.  GCC describes that as
+			 * DW_OP_call_frame_cfa, which no register holds across
+			 * the whole function, so a consumer that only has
+			 * pt_regs at the inline site cannot use it.  Resolve it
+			 * there into register + offset, e.g. rbp+16 once the
+			 * frame is set up, rsp+N before; if it cannot be, the
+			 * parameter is unavailable.
+			 */
+			if (site_addr) {
+				unsigned int reg;
+				int64_t fb_offset;
+
+				if (dwarf_cu__frame_base_at(cu->priv, site_addr, &reg, &fb_offset))
+					parameter__record_loc_reg(parm, DW_OP_reg0 + reg,
+								  fb_offset + dwarf_op__snumber(expr),
+								  had_deref || !had_stack_value,
+								  size);
+				break;
+			}
 			if (selected && size) {
 				int64_t loc_offset = dwarf_op__snumber(expr);
 
@@ -3502,10 +3608,20 @@ static struct tag *die__create_new_function(Dwarf_Die *die, struct cu *cu, struc
 		/* For clang, we determine if function signature changes via DW_AT_calling_convention
 		 * set to DW_CC_nocall.
 		 */
+		struct dwarf_cu *dcu = cu->priv;
+		Dwarf_Die saved_subprog = dcu->subprog;
+		bool saved_in_subprog = dcu->in_subprog;
+		int err;
+
 		if (cu->producer_clang)
 			function->proto.signature_changed = function__signature_changed(function, die);
 
-		if (die__process_function(die, &function->proto, &function->lexblock, cu, conf) != 0) {
+		dcu->subprog = *die;
+		dcu->in_subprog = true;
+		err = die__process_function(die, &function->proto, &function->lexblock, cu, conf);
+		dcu->subprog = saved_subprog;
+		dcu->in_subprog = saved_in_subprog;
+		if (err != 0) {
 			function__delete(function, cu);
 			function = NULL;
 		}
