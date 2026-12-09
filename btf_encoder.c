@@ -3149,8 +3149,6 @@ static bool ftype__has_uncertain_arg_loc(struct cu *cu, struct ftype *ftype)
 	return false;
 }
 
-#define BTF_LOC_PARAM_FBREG	0xffffffff
-
 static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
 				      struct loc_param *lp)
 {
@@ -3196,18 +3194,11 @@ static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
 		}
 		return 1;
 	}
-	if (param->loc_stack) {
-		lp->size = size;
-		lp->flags = BTF_LOC_PARAM_REG;
-		if (param->loc_deref)
-			lp->flags |= BTF_LOC_PARAM_DEREF;
-		lp->values[lp->nvalues++] = BTF_LOC_PARAM_FBREG;
-		if (param->loc_offset) {
-			lp->flags |= BTF_LOC_PARAM_OFFSET | BTF_LOC_PARAM_SIGNED;
-			lp->values[lp->nvalues++] = param->loc_offset;
-		}
-		return 1;
-	}
+	/*
+	 * DW_OP_fbreg locations were resolved to register + offset at the
+	 * inline site by the DWARF loader, or dropped; never emit
+	 * BTF_LOC_PARAM_FBREG, which consumers cannot evaluate from pt_regs.
+	 */
 	return 0;
 }
 

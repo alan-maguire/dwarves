@@ -3343,6 +3343,132 @@ out_enomem:
 	return -ENOMEM;
 }
 
+/*
+ * Decode a single-op "register + offset" DWARF expression, as used for both
+ * DW_AT_frame_base and CFA rules.  @reg is a DWARF register number.
+ */
+static bool dwarf_op__reg_offset(const Dwarf_Op *op, unsigned int *reg, int64_t *offset)
+{
+	switch (op->atom) {
+	case DW_OP_reg0 ... DW_OP_reg31:
+		*reg = op->atom - DW_OP_reg0;
+		*offset = 0;
+		return true;
+	case DW_OP_regx:
+		*reg = op->number;
+		*offset = 0;
+		return true;
+	case DW_OP_breg0 ... DW_OP_breg31:
+		*reg = op->atom - DW_OP_breg0;
+		*offset = dwarf_op__snumber(op);
+		return true;
+	case DW_OP_bregx:
+		*reg = op->number;
+		*offset = (int64_t)(Dwarf_Sword)op->number2;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Return the CFA at DWARF address @pc as register + offset, from the CFI
+ * of the module the CU belongs to.  Called with libdw__lock held.
+ */
+static bool cu__cfa_at(struct cu *cu, Dwarf_Addr pc, unsigned int *reg, int64_t *offset)
+{
+	Dwarf_Addr dw_bias, cfi_bias;
+	Dwarf_Frame *frame;
+	Dwarf_CFI *cfi;
+	Dwarf_Op *ops;
+	GElf_Ehdr ehdr;
+	size_t nops;
+	bool ret = false;
+
+	if (cu->dwfl == NULL || dwfl_module_getdwarf(cu->dwfl, &dw_bias) == NULL)
+		return false;
+	/* dwfl applies ET_REL relocations to .debug_frame like other debug sections. */
+	cfi = dwfl_module_dwarf_cfi(cu->dwfl, &cfi_bias);
+	/* .eh_frame is SHF_ALLOC, so its ET_REL FDE addresses are not relocated. */
+	if (cfi == NULL && cu->elf && gelf_getehdr(cu->elf, &ehdr) && ehdr.e_type != ET_REL)
+		cfi = dwfl_module_eh_cfi(cu->dwfl, &cfi_bias);
+	if (cfi == NULL)
+		return false;
+
+	if (dwarf_cfi_addrframe(cfi, pc + dw_bias - cfi_bias, &frame) != 0)
+		return false;
+	if (dwarf_frame_cfa(frame, &ops, &nops) == 0 && nops == 1)
+		ret = dwarf_op__reg_offset(&ops[0], reg, offset);
+	free(frame);
+	return ret;
+}
+
+/*
+ * Evaluate the frame base of the subprogram enclosing an inline site at
+ * DWARF address @pc as register + offset.
+ */
+static bool dwarf_cu__frame_base_at(struct dwarf_cu *dcu, Dwarf_Addr pc,
+				    unsigned int *reg, int64_t *offset)
+{
+	Dwarf_Attribute attr;
+	Dwarf_Op *ops;
+	size_t nops;
+	bool ret = false;
+
+	if (!dcu->in_subprog || pc == 0)
+		return false;
+
+	libdw__lock_lock();
+	if (dwarf_attr(&dcu->subprog, DW_AT_frame_base, &attr) == NULL ||
+	    dwarf_getlocation_addr(&attr, pc, &ops, &nops, 1) != 1 || nops != 1)
+		goto out;
+	if (ops[0].atom == DW_OP_call_frame_cfa)
+		ret = cu__cfa_at(dcu->cu, pc, reg, offset);
+	else
+		ret = dwarf_op__reg_offset(&ops[0], reg, offset);
+out:
+	libdw__lock_unlock();
+	return ret;
+}
+
+/*
+ * DW_OP_fbreg is relative to the frame base of the enclosing concrete
+ * subprogram.  GCC describes that as DW_OP_call_frame_cfa, which no
+ * register holds across the whole function, so a consumer that only has
+ * pt_regs at the inline site cannot use it.  Since an inline site has a
+ * fixed address, resolve the frame base there into register + offset
+ * (e.g. rbp+16 once the frame is set up, rsp+N before) and fold it into
+ * the parameter offset.  Locations that cannot be resolved are dropped,
+ * so they are encoded as unavailable.
+ */
+static void inline_expansion__resolve_fbreg(struct inline_expansion *exp, struct cu *cu)
+{
+	struct parameter *parm;
+	unsigned int reg = 0;
+	int64_t fb_offset = 0;
+	int resolved = -1;
+
+	inline_expansion__for_each_parameter(exp, parm) {
+		int64_t offset;
+
+		if (!parm->loc_stack)
+			continue;
+		parm->loc_stack = 0;
+		/* A register location is preferred by the encoder anyway. */
+		if (parm->loc_reg != PARAMETER_UNKNOWN_REG)
+			continue;
+		if (resolved < 0)
+			resolved = dwarf_cu__frame_base_at(cu->priv, exp->site_addr,
+							   &reg, &fb_offset);
+		if (!resolved)
+			continue;
+		offset = fb_offset + parm->loc_offset;
+		if (offset < INT32_MIN || offset > INT32_MAX)
+			continue;
+		parm->loc_reg = DW_OP_reg0 + reg;
+		parm->loc_offset = offset;
+	}
+}
+
 static struct tag *die__create_new_inline_expansion(Dwarf_Die *die,
 						    struct lexblock *lexblock,
 						    struct cu *cu, struct conf_load *conf)
@@ -3356,6 +3482,7 @@ static struct tag *die__create_new_inline_expansion(Dwarf_Die *die,
 		tag__delete(&exp->ip.tag, cu);
 		return NULL;
 	}
+	inline_expansion__resolve_fbreg(exp, cu);
 
 	if (lexblock != NULL)
 		lexblock__add_inline_expansion(lexblock, exp);
