@@ -2236,6 +2236,26 @@ static struct formal_parameter_pack *formal_parameter_pack__new(Dwarf_Die *die, 
 	return pack;
 }
 
+/*
+ * Return the address at which execution enters an inline expansion; this
+ * is where a tracer probes it and where its parameter locations must hold.
+ * Instruction scheduling often moves code belonging to the inline (or to
+ * the caller, attributed to it) ahead of that point, so the lowest address
+ * of its ranges can be reached before the arguments are set up.
+ * DW_AT_entry_pc names the actual entry; fall back to the start address.
+ */
+static uint64_t inline_expansion__entry_addr(const struct inline_expansion *exp,
+					     Dwarf_Die *die)
+{
+	Dwarf_Addr entry;
+
+	/* An entry before the start address would not be a usable entry_pc. */
+	if (dwarf_hasattr(die, DW_AT_entry_pc) && dwarf_entrypc(die, &entry) == 0 &&
+	    entry >= exp->ip.addr)
+		return entry;
+	return exp->ip.addr;
+}
+
 static struct inline_expansion *inline_expansion__new(Dwarf_Die *die, struct cu *cu, struct conf_load *conf)
 {
 	struct inline_expansion *exp = tag__alloc(cu, sizeof(*exp));
@@ -2259,6 +2279,7 @@ static struct inline_expansion *inline_expansion__new(Dwarf_Die *die, struct cu 
 
 		exp->ip.addr = 0;
 		exp->high_pc = 0;
+		exp->site_addr = 0;
 		exp->nr_parms = 0;
 		INIT_LIST_HEAD(&exp->parms);
 
@@ -2287,6 +2308,8 @@ static struct inline_expansion *inline_expansion__new(Dwarf_Die *die, struct cu 
 					exp->ip.addr = start;
 			}
 		}
+
+		exp->site_addr = inline_expansion__entry_addr(exp, die);
 	}
 out:
 	return exp;

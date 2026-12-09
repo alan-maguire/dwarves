@@ -3265,7 +3265,7 @@ static int btf_encoder__add_inline_expansion(struct btf_encoder *encoder,
 	int err;
 
 	if (!ie->function || !ie->name ||
-	    !btf_encoder__inline_addr_to_section(encoder, ie->ip.addr,
+	    !btf_encoder__inline_addr_to_section(encoder, ie->site_addr,
 						 &section_idx, &section_offset))
 		return 0;
 	ftype = &ie->function->proto;
