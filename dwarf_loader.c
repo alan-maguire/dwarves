@@ -1935,7 +1935,7 @@ static void parameter__finish_piece_decode(struct parameter *parm, Dwarf_Die *di
  * The later function-level pass decides whether the source aggregate is still
  * ABI-preserved or should be replaced by the single used member candidate.
  */
-static void parameter__multi_exprs(Dwarf_Op *expr, int loc_num, struct cu *cu,
+static void parameter__multi_exprs(Dwarf_Op *expr, bool selected, struct cu *cu,
 				   size_t exprlen, struct parameter *parm)
 {
 	int regs[2], nregs = 0;
@@ -1946,7 +1946,7 @@ static void parameter__multi_exprs(Dwarf_Op *expr, int loc_num, struct cu *cu,
 	case DW_OP_lit0 ... DW_OP_lit31:
 	case DW_OP_constu:
 	case DW_OP_consts:
-		if (loc_num == 0) {
+		if (selected) {
 			uint64_t value = expr[0].atom;
 
 			if (expr[0].atom >= DW_OP_lit0 && expr[0].atom <= DW_OP_lit31)
@@ -1966,11 +1966,11 @@ static void parameter__multi_exprs(Dwarf_Op *expr, int loc_num, struct cu *cu,
 
 		switch (expr[0].atom) {
 		case DW_OP_reg0 ... DW_OP_reg31:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_reg(parm, expr[0].atom, 0, false, size);
 			return;
 		case DW_OP_breg0 ... DW_OP_breg31:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_reg(parm,
 							  expr[0].atom - DW_OP_breg0 + DW_OP_reg0,
 							  dwarf_op__snumber(&expr[0]),
@@ -2017,29 +2017,57 @@ static void parameter__multi_exprs(Dwarf_Op *expr, int loc_num, struct cu *cu,
 		}
 	}
 
-	if (loc_num == 0 && reg_pieces && nregs == ARRAY_SIZE(regs) &&
+	if (selected && reg_pieces && nregs == ARRAY_SIZE(regs) &&
 	    piece_size == parm->type_byte_size)
 		parameter__record_loc_reg_pair(parm, DW_OP_reg0 + regs[0],
 					       DW_OP_reg0 + regs[1]);
 }
 
+/*
+ * Does a location list entry [@start, @end) hold at @addr?  An empty range
+ * at @addr is valid between two location views there; views do not change
+ * the machine state, so such an entry holds at @addr as well.
+ */
+static bool dwarf_loc__covers(Dwarf_Addr start, Dwarf_Addr end, Dwarf_Addr addr)
+{
+	return (start <= addr && addr < end) || (start == addr && end == addr);
+}
+
+/*
+ * Decode the location of @parm.  For a function parameter (@site_addr 0)
+ * the first location list entry approximates the location at entry, and
+ * pieces are accumulated over all entries.  For a parameter of an inline
+ * expansion only its location where execution enters the inline,
+ * @site_addr, matters: use the entry that holds there; if none does, the
+ * parameter has no location at the site.
+ */
 static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *conf,
 				       struct cu *cu, Dwarf_Die *die,
-				       struct parameter *parm)
+				       struct parameter *parm, Dwarf_Addr site_addr)
 {
 	Dwarf_Addr base, start, end;
 	Dwarf_Op *expr, *entry_ops;
 	Dwarf_Attribute entry_attr;
 	size_t exprlen, entry_len;
 	ptrdiff_t offset = 0;
+	bool found = false;
 	int loc_num = -1;
 
 	libdw__lock_lock();
 	while ((offset = __dwarf_getlocations(attr, offset, &base, &start, &end, &expr, &exprlen)) > 0) {
 		bool had_stack_value = false, had_deref = false;
 		uint8_t size = 0;
+		bool selected;
 
 		loc_num++;
+		if (site_addr) {
+			if (found || !dwarf_loc__covers(start, end, site_addr))
+				continue;
+			found = true;
+			selected = true;
+		} else {
+			selected = loc_num == 0;
+		}
 		if (exprlen == 0)
 			continue;
 
@@ -2067,7 +2095,7 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 			continue;
 
 		if (exprlen != 1) {
-			parameter__multi_exprs(expr, loc_num, cu, exprlen, parm);
+			parameter__multi_exprs(expr, selected, cu, exprlen, parm);
 			continue;
 		}
 
@@ -2075,11 +2103,11 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 
 		switch (expr->atom) {
 		case DW_OP_reg0 ... DW_OP_reg31:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_reg(parm, expr->atom, 0, false, size);
 			break;
 		case DW_OP_breg0 ... DW_OP_breg31:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_reg(parm,
 							  expr->atom - DW_OP_breg0 + DW_OP_reg0,
 							  dwarf_op__snumber(expr),
@@ -2087,7 +2115,7 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 							  size);
 			break;
 		case DW_OP_fbreg:
-			if (loc_num == 0 && size) {
+			if (selected && size) {
 				int64_t loc_offset = dwarf_op__snumber(expr);
 
 				parm->loc_stack = 1;
@@ -2098,19 +2126,19 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 			}
 			break;
 		case DW_OP_lit0 ... DW_OP_lit31:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_const(parm, expr->atom - DW_OP_lit0,
 							    size, false, false);
 			break;
 		case DW_OP_const1u ... DW_OP_consts:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_const(parm, dwarf_op__const_value(expr),
 							    size,
 							    dwarf_op__const_signed(expr->atom),
 							    false);
 			break;
 		case DW_OP_addr:
-			if (loc_num == 0)
+			if (selected)
 				parameter__record_loc_const(parm, expr->number, cu->addr_size,
 							    false, true);
 			break;
@@ -2130,7 +2158,7 @@ static void parameter__decode_location(Dwarf_Attribute *attr, struct conf_load *
 
 static struct parameter *parameter__new(Dwarf_Die *die, struct cu *cu, struct conf_load *conf,
 					struct ftype *ftype, int param_idx,
-					bool decode_location)
+					bool decode_location, Dwarf_Addr site_addr)
 {
 	struct parameter *parm = tag__alloc(cu, sizeof(*parm));
 
@@ -2187,7 +2215,7 @@ static struct parameter *parameter__new(Dwarf_Die *die, struct cu *cu, struct co
 			parameter__record_attr_const_value(&attr, cu, parm);
 		parm->has_loc = dwarf_attr(die, DW_AT_location, &attr) != NULL;
 		if (parm->has_loc)
-			parameter__decode_location(&attr, conf, cu, die, parm);
+			parameter__decode_location(&attr, conf, cu, die, parm, site_addr);
 	}
 
 	return parm;
@@ -2207,7 +2235,7 @@ static int formal_parameter_pack__load_params(struct formal_parameter_pack *pack
 			continue;
 		}
 
-		struct parameter *param = parameter__new(die, cu, conf, NULL, -1, false);
+		struct parameter *param = parameter__new(die, cu, conf, NULL, -1, false, 0);
 
 		if (param == NULL)
 			return -1;
@@ -2826,7 +2854,8 @@ static struct tag *die__create_new_parameter(Dwarf_Die *die,
 					     int param_idx)
 {
 	struct parameter *parm = parameter__new(die, cu, conf, ftype, param_idx,
-					       ftype != NULL || exp != NULL);
+					       ftype != NULL || exp != NULL,
+					       exp != NULL ? exp->site_addr : 0);
 
 	if (parm == NULL)
 		return NULL;
