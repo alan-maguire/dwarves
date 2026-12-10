@@ -3233,16 +3233,20 @@ static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
 						uint32_t *section_idx,
 						uint32_t *section_offset)
 {
-	Dwarf_Addr offset, bias;
+	Dwarf_Addr offset, bias, dw_bias = 0;
 	Elf_Scn *section;
 	GElf_Ehdr ehdr;
 	size_t idx;
 
 	/*
 	 * DWFL accounts for ET_REL relocations and identifies the actual
-	 * executable section for ET_EXEC inputs.
+	 * executable section for ET_EXEC inputs.  It takes module addresses,
+	 * which differ from DWARF addresses by the module's bias: e.g. 0x10000
+	 * for an arm64 vmlinux, whose first PT_LOAD is at file offset 0x10000.
 	 */
-	offset = addr;
+	if (dwfl_module_getdwarf(encoder->cu->dwfl, &dw_bias) == NULL)
+		dw_bias = 0;
+	offset = addr + dw_bias;
 	section = dwfl_module_address_section(encoder->cu->dwfl, &offset, &bias);
 	idx = section ? elf_ndxscn(section) : 0;
 	if (idx && idx < encoder->seccnt &&
