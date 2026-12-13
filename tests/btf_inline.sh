@@ -113,9 +113,12 @@ if ! pfunct --all --format_path=btf "$btf" 2>/dev/null | grep -Fq "inline int co
 	test_fail
 fi
 
+# Without the ELF a parameter location is whatever DWARF says: a
+# register number on x86_64, a frame-pointer offset where the ABI
+# passes it on the stack, as i386 does here.
 if ! inline_sites=$(pfunct --inline_sites "$btf" 2>/dev/null) ||
-	   ! grep -Eq 'scale\(int value \[reg[0-9]+\], int factor \[const 0x2\]\)' <<<"$inline_sites"; then
-	error_log "pfunct did not render a fallback register name for an inline parameter"
+	   ! grep -Eq 'scale\(int value \[(reg[0-9]+|\*[(]fbreg(\+[0-9]+)?[)])\], int factor \[const 0x2\]\)' <<<"$inline_sites"; then
+	error_log "pfunct did not render a fallback location for an inline parameter"
 	test_fail
 fi
 
