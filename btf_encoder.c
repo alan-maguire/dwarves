@@ -87,6 +87,8 @@ struct btf_encoder_func_annot {
 struct loc_param {
 	uint32_t flags;
 	uint32_t values[2];
+	/* Section the address value is relative to, 0 for the image base. */
+	uint32_t section_idx;
 	uint8_t nvalues;
 	uint8_t size;
 };
@@ -208,6 +210,7 @@ struct btf_encoder {
 	struct elf_secinfo *secinfo;
 	size_t             seccnt;
 	uint64_t           addr_base;
+	bool               is_rel;
 	int                encode_vars;
 	struct btf_encoder_func_states func_states;
 	struct btf_encoder_func_states loc_states;
@@ -219,6 +222,10 @@ struct btf_encoder {
 };
 
 static int btf_encoder__add_locsec(struct btf_encoder *encoder);
+static bool btf_encoder__addr_to_section(struct btf_encoder *encoder,
+					 Dwarf_Addr addr, uint64_t flags,
+					 uint32_t *section_idx,
+					 uint32_t *section_offset);
 
 /* Half open interval representing range of addresses containing kfuncs */
 struct btf_kfunc_set_range {
@@ -2730,6 +2737,9 @@ static size_t get_elf_section(struct btf_encoder *encoder, uint64_t addr)
 		if (!(encoder->secinfo[i].type == SHT_PROGBITS ||
 		     encoder->secinfo[i].type == SHT_NOBITS))
 			continue;
+		/* Variables are only present in runtime allocated sections. */
+		if (!(encoder->secinfo[i].flags & SHF_ALLOC))
+			continue;
 
 		if (encoder->secinfo[i].addr <= addr &&
 		    (addr - encoder->secinfo[i].addr) < encoder->secinfo[i].sz)
@@ -2785,6 +2795,19 @@ bool variable_in_sec(struct btf_encoder *encoder, const char *name, size_t shndx
 	return false;
 }
 
+static bool variable_has_composite_location(const struct variable *var)
+{
+	const struct location *loc = &var->location;
+
+	for (size_t i = 0; i < loc->exprlen; i++) {
+		if (loc->expr[i].atom == DW_OP_piece ||
+		    loc->expr[i].atom == DW_OP_bit_piece)
+			return true;
+	}
+
+	return false;
+}
+
 static int btf_encoder__encode_cu_variables(struct btf_encoder *encoder)
 {
 	struct cu *cu = encoder->cu;
@@ -2829,6 +2852,10 @@ static int btf_encoder__encode_cu_variables(struct btf_encoder *encoder)
 		 *   e.g. function static variables
 		 */
 		if (!var->top_level || var->artificial || var->scope != VSCOPE_GLOBAL)
+			continue;
+
+		/* BTF cannot describe composite variable locations */
+		if (variable_has_composite_location(var))
 			continue;
 
 		/* addr has to be recorded before we follow spec */
@@ -2890,7 +2917,7 @@ static int btf_encoder__encode_cu_variables(struct btf_encoder *encoder)
 		}
 		if (addr > UINT32_MAX) {
 			if (encoder->verbose)
-				fprintf(stderr, "Ignoring variable '%s' - its offset %zu doesn't fit in a u32\n",
+				fprintf(stderr, "Ignoring variable '%s' - its offset %" PRIu64 " doesn't fit in a u32\n",
 					name, addr);
 			continue;
 		}
@@ -3065,6 +3092,7 @@ struct btf_encoder *btf_encoder__new(struct cu *cu, const char *detached_filenam
 		}
 
 		encoder->addr_base = addr_base == UINT64_MAX ? 0 : addr_base;
+		encoder->is_rel = ehdr.e_type == ET_REL;
 
 		if (!found_percpu && encoder->verbose)
 			printf("%s: '%s' doesn't have '%s' section\n", __func__, cu->filename, PERCPU_SECTION);
@@ -3148,10 +3176,12 @@ static bool ftype__has_uncertain_arg_loc(struct cu *cu, struct ftype *ftype)
 
 #define BTF_LOC_PARAM_FBREG	0xffffffff
 
-static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
+static int btf_encoder__add_loc_param(struct btf_encoder *encoder,
+				      struct parameter *param,
 				      struct loc_param *lp)
 {
 	uint8_t size = param->loc_size ?: sizeof(uint64_t);
+	uint64_t base = encoder->addr_base;
 	uint64_t value;
 
 	memset(lp, 0, sizeof(*lp));
@@ -3163,9 +3193,34 @@ static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
 		lp->size = size;
 		lp->flags = BTF_LOC_PARAM_CONST;
 		if (param->loc_addr) {
-			lp->flags |= BTF_LOC_PARAM_ADDR;
-			if (value >= base)
+			uint32_t section_idx, section_offset;
+
+			/*
+			 * The address is encoded as an offset from the image
+			 * base. A relocatable object has no image base, its
+			 * sections are loaded separately, so the address is
+			 * encoded as an offset in its section and the section
+			 * name is stored in the LOC_PARAM name, which needs
+			 * libbpf with btf__add_loc_param_named.
+			 */
+			if (encoder->is_rel) {
+				if (!btf__add_loc_param_named ||
+				    !btf_encoder__addr_to_section(encoder, value, SHF_ALLOC,
+								  &section_idx,
+								  &section_offset)) {
+					memset(lp, 0, sizeof(*lp));
+					return 0;
+				}
+				lp->section_idx = section_idx;
+				value = section_offset;
+			} else {
+				if (value < base) {
+					memset(lp, 0, sizeof(*lp));
+					return 0;
+				}
 				value -= base;
+			}
+			lp->flags |= BTF_LOC_PARAM_ADDR;
 		}
 		if (param->loc_signed)
 			lp->flags |= BTF_LOC_PARAM_SIGNED;
@@ -3208,10 +3263,14 @@ static int btf_encoder__add_loc_param(struct parameter *param, uint64_t base,
 	return 0;
 }
 
-static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
-						Dwarf_Addr addr,
-						uint32_t *section_idx,
-						uint32_t *section_offset)
+/*
+ * Find the section with all the @flags set that @addr belongs to and
+ * the offset of @addr in that section.
+ */
+static bool btf_encoder__addr_to_section(struct btf_encoder *encoder,
+					 Dwarf_Addr addr, uint64_t flags,
+					 uint32_t *section_idx,
+					 uint32_t *section_offset)
 {
 	Dwarf_Addr offset, bias;
 	Elf_Scn *section;
@@ -3220,27 +3279,27 @@ static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
 
 	/*
 	 * DWFL accounts for ET_REL relocations and identifies the actual
-	 * executable section for ET_EXEC inputs.
+	 * section for ET_EXEC inputs.
 	 */
 	offset = addr;
 	section = dwfl_module_address_section(encoder->cu->dwfl, &offset, &bias);
 	idx = section ? elf_ndxscn(section) : 0;
 	if (idx && idx < encoder->seccnt &&
-	    (encoder->secinfo[idx].flags & SHF_EXECINSTR) &&
+	    (encoder->secinfo[idx].flags & flags) == flags &&
 	    offset <= UINT32_MAX)
 		goto found;
 
 	/*
 	 * DWARF PCs in ET_DYN files are link-time addresses, whereas DWFL
 	 * expects runtime addresses. Match PIE and shared-object addresses
-	 * directly against their executable ELF sections instead.
+	 * directly against their ELF sections instead.
 	 */
 	if (gelf_getehdr(encoder->cu->elf, &ehdr) == NULL ||
 	    ehdr.e_type != ET_DYN)
 		return false;
 
 	idx = get_elf_section(encoder, addr);
-	if (!idx || !(encoder->secinfo[idx].flags & SHF_EXECINSTR))
+	if (!idx || (encoder->secinfo[idx].flags & flags) != flags)
 		return false;
 
 	offset = addr - encoder->secinfo[idx].addr;
@@ -3250,6 +3309,16 @@ found:
 	*section_idx = idx;
 	*section_offset = offset;
 	return true;
+}
+
+/* Inlined instances are located in executable sections. */
+static bool btf_encoder__inline_addr_to_section(struct btf_encoder *encoder,
+						Dwarf_Addr addr,
+						uint32_t *section_idx,
+						uint32_t *section_offset)
+{
+	return btf_encoder__addr_to_section(encoder, addr, SHF_EXECINSTR,
+					    section_idx, section_offset);
 }
 
 static int btf_encoder__add_inline_expansion(struct btf_encoder *encoder,
@@ -3284,7 +3353,7 @@ static int btf_encoder__add_inline_expansion(struct btf_encoder *encoder,
 	}
 	inline_expansion__for_each_parameter(ie, param) {
 		if (param->idx < loc->nparams)
-			btf_encoder__add_loc_param(param, encoder->addr_base,
+			btf_encoder__add_loc_param(encoder, param,
 						   &loc->params[param->idx]);
 	}
 	err = btf_encoder__save_func(encoder, ie->function, NULL, loc);
@@ -3345,7 +3414,13 @@ static int btf_encoder__add_locsec(struct btf_encoder *encoder)
 			/* A zero id in LOC_PROTO represents unavailable location data. */
 			if (!p->size)
 				continue;
-			param_ids[j] = btf__add_loc_param(encoder->btf, p->size, p->flags);
+			/* The address is relative to the section stored in the name. */
+			if (p->section_idx)
+				param_ids[j] = btf__add_loc_param_named(encoder->btf,
+							encoder->secinfo[p->section_idx].name,
+							p->size, p->flags);
+			else
+				param_ids[j] = btf__add_loc_param(encoder->btf, p->size, p->flags);
 			if (param_ids[j] < 0) {
 				err = param_ids[j];
 				free(param_ids);
