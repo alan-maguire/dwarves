@@ -216,9 +216,18 @@ if ! "$CLANG" -g -gdwarf-5 -O2 -fPIC -shared -o "$bin" "$src"; then
 	test_fail
 fi
 
+# Prefer DWARF5, but old readelf (EL8 2.30, EL9 2.35) exits 1 on its
+# indexed forms (37/27) despite valid DWARF; DWARF4 still emits the
+# DW_OP_piece location in forms it parses, so fall back to DWARF4.
 if ! dwarf=$(LC_ALL=C readelf --debug-dump=info --wide "$bin"); then
-	error_log "FAIL: could not read split variable fixture DWARF"
-	test_fail
+	verbose_log "WARNING: readelf cannot read DWARF5 indexed forms (37/27), falling back to DWARF4"
+	if ! "$CLANG" -g -gdwarf-4 -O2 -fPIC -shared -o "$bin" "$src" ||
+	   ! dwarf=$(LC_ALL=C readelf --debug-dump=info --wide "$bin"); then
+		# Built before pahole runs, so a readelf reading neither
+		# version cannot verify the precondition: skip, not fail.
+		info_log "Composite DWARF location: skipped (readelf cannot read the fixture DWARF)"
+		test_pass
+	fi
 fi
 
 # Only check BTF when the compiler actually emitted a composite location
