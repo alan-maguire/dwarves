@@ -113,18 +113,34 @@ if ! pfunct --all --format_path=btf "$btf" 2>/dev/null | grep -Fq "inline int co
 	test_fail
 fi
 
+# gcc on riscv64 emits no location or call value for the inlined
+# scale() parameters, so pfunct renders them unavailable there,
+# with or without the ELF; a future gcc may emit one, so accept a
+# real location too.  Elsewhere factor propagates as a constant
+# and value is a register or a stack address.
+arch=$(uname -m)
+if [ "$arch" = riscv64 ]; then
+	fallback_re='scale\(int value \[(unavailable|reg[0-9]+|\*[(]fbreg(\+[0-9]+)?[)])\], int factor \[(unavailable|const 0x2)\]\)'
+	elf_re='scale\(int value \[[^][,[:space:]]+\], int factor \[(unavailable|const 0x2)\]\)'
+else
+	fallback_re='scale\(int value \[(reg[0-9]+|\*[(]fbreg(\+[0-9]+)?[)])\], int factor \[const 0x2\]\)'
+	elf_re='scale\(int value \[[^][,[:space:]]+\], int factor \[const 0x2\]\)'
+fi
+# With the ELF a raw register number means it was not resolved.
+elf_reg_re='scale\(int value \[reg[0-9]+\]'
+
 # Without the ELF a parameter location is whatever DWARF says: a
 # register number on x86_64, a frame-pointer offset where the ABI
 # passes it on the stack, as i386 does here.
 if ! inline_sites=$(pfunct --inline_sites "$btf" 2>/dev/null) ||
-	   ! grep -Eq 'scale\(int value \[(reg[0-9]+|\*[(]fbreg(\+[0-9]+)?[)])\], int factor \[const 0x2\]\)' <<<"$inline_sites"; then
+	   ! grep -Eq "$fallback_re" <<<"$inline_sites"; then
 	error_log "pfunct did not render a fallback location for an inline parameter"
 	test_fail
 fi
 
 if ! inline_sites=$(pfunct --inline_sites --elf "$obj" "$btf" 2>/dev/null) ||
-	   ! grep -Eq 'scale\(int value \[[^][,[:space:]]+\], int factor \[const 0x2\]\)' <<<"$inline_sites" ||
-	   grep -Eq 'scale\(int value \[reg[0-9]+\], int factor \[const 0x2\]\)' <<<"$inline_sites" ||
+	   ! grep -Eq "$elf_re" <<<"$inline_sites" ||
+	   grep -Eq "$elf_reg_re" <<<"$inline_sites" ||
 	   ! grep -Eq '\[wrapper_once\+0x[0-9a-f]+, ' <<<"$inline_sites"; then
 	error_log "pfunct did not resolve inline-site registers and containing functions through ELF"
 	test_fail
@@ -149,8 +165,8 @@ if ! pahole -J --btf_features=default,inline "$obj"; then
 fi
 
 if ! inline_sites=$(pfunct --inline_sites "$obj" 2>/dev/null) ||
-	   ! grep -Eq 'scale\(int value \[[^][,[:space:]]+\], int factor \[const 0x2\]\)' <<<"$inline_sites" ||
-	   grep -Eq 'scale\(int value \[reg[0-9]+\], int factor \[const 0x2\]\)' <<<"$inline_sites" ||
+	   ! grep -Eq "$elf_re" <<<"$inline_sites" ||
+	   grep -Eq "$elf_reg_re" <<<"$inline_sites" ||
 	   ! grep -Eq '\[wrapper_once\+0x[0-9a-f]+, ' <<<"$inline_sites"; then
 	error_log "pfunct did not resolve inline-site registers and containing functions from embedded ELF BTF"
 	test_fail
