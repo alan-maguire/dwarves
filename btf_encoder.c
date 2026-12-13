@@ -2262,18 +2262,23 @@ out:
 }
 
 /* Returns if `sym` points to a kfunc set */
-static int is_sym_kfunc_set(GElf_Sym *sym, const char *name, Elf_Data *idlist, size_t idlist_addr)
+static int is_sym_kfunc_set(GElf_Sym *sym, const char *name, Elf_Data *idlist, uint64_t idlist_addr)
 {
 	void *ptr = idlist->d_buf;
 	struct btf_id_set8 *set;
-	ptrdiff_t off;
+	uint64_t off;
 
 	/* kfuncs are only found in BTF_SET8's */
 	if (!strstarts(name, BTF_ID_SET8_PFX))
 		return false;
 
+	/* st_value and sh_addr are kernel addresses, so keep this in 64 bits:
+	 * a 32-bit build of pahole tagged no kfunc at all.  What bounds off
+	 * now is the size check below.
+	 */
 	off = sym->st_value - idlist_addr;
-	if (off < 0 || (size_t)off + sizeof(*set) > idlist->d_size) {
+	if (off > (uint64_t)idlist->d_size ||
+	    (uint64_t)idlist->d_size - off < sizeof(*set)) {
 		fprintf(stderr, "%s: symbol '%s' out of bounds\n", __func__, name);
 		return false;
 	}
@@ -2331,7 +2336,7 @@ static int btf_encoder__collect_kfuncs(struct btf_encoder *encoder)
 	Elf_Data *idlist = NULL;
 	Elf_Scn *symscn = NULL;
 	int symbols_shndx = -1;
-	size_t idlist_addr = 0;
+	uint64_t idlist_addr = 0;
 	int fd = -1, err = -1;
 	int idlist_shndx = -1;
 	size_t strtabidx = 0;
@@ -2458,7 +2463,7 @@ static int btf_encoder__collect_kfuncs(struct btf_encoder *encoder)
 		struct elf_function *elf_fn;
 		unsigned int ranges_cnt;
 		char *func, *name;
-		ptrdiff_t off;
+		uint64_t off;
 		GElf_Sym sym;
 		bool found;
 		unsigned int j;
@@ -2483,12 +2488,13 @@ static int btf_encoder__collect_kfuncs(struct btf_encoder *encoder)
 		ranges_cnt = gobuffer__nr_entries(&btf_kfunc_ranges);
 		found = false;
 		for (j = 0; j < ranges_cnt; j++) {
-			size_t addr = sym.st_value;
+			uint64_t addr = sym.st_value;
 
 			if (ranges[j].start <= addr && addr < ranges[j].end) {
 				found = true;
 				off = addr - idlist_addr;
-				if (off < 0 || off + sizeof(*pair) > idlist->d_size) {
+				if (off > (uint64_t)idlist->d_size ||
+				    (uint64_t)idlist->d_size - off < sizeof(*pair)) {
 					fprintf(stderr, "%s: kfunc '%s' offset outside section '%s'\n",
 						__func__, func, BTF_IDS_SECTION);
 					free(func);
