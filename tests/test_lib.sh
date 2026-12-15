@@ -94,6 +94,28 @@ color_print()
 	fi
 }
 
+# Does this vmlinux carry the DWARF the tests encode from?  A kernel image
+# installed without its debuginfo package has .BTF and .BTF_ids but no
+# .debug_* sections: pahole then writes an empty BTF and every check on the
+# encoded output fails, which is an environment gap, not a pahole bug.
+vmlinux_has_dwarf()
+{
+	local vmlinux=$1
+
+	[ -f "$vmlinux" ] || return 1
+
+	if command -v readelf > /dev/null 2>&1; then
+		readelf -SW "$vmlinux" 2>/dev/null | grep -q '^\s*\[ *[0-9]*\] \.debug_info'
+		return $?
+	fi
+	if command -v objdump > /dev/null 2>&1; then
+		objdump -h "$vmlinux" 2>/dev/null | grep -q '\.debug_info'
+		return $?
+	fi
+	# Neither tool: cannot tell, keep the previous behaviour.
+	return 0
+}
+
 # Look for a vmlinux to use in the tests, given that most tests don't
 # need the vmlinux to match the running kernel, just need a vmlinux
 # with the kernel data structures, so search the standard places where
@@ -107,9 +129,15 @@ find_vmlinux()
 	# /lib/modules/<version>/build/vmlinux is how the kernel build
 	# directory installs it, and /boot/vmlinux-<version> on some other
 	# distributions.
-	ls -1 /usr/lib/debug/lib/modules/*/vmlinux \
+	for vmlinux in $(ls -1 /usr/lib/debug/lib/modules/*/vmlinux \
 		/lib/modules/*/build/vmlinux \
-		/boot/vmlinux-* 2>/dev/null | sort -V | tail -1
+		/boot/vmlinux-* 2>/dev/null | sort -Vr) ; do
+		if vmlinux_has_dwarf "$vmlinux" ; then
+			printf '%s\n' "$vmlinux"
+			return 0
+		fi
+	done
+	return 1
 }
 
 get_vmlinux()
@@ -125,8 +153,23 @@ get_vmlinux()
 		vmlinux=""
 	fi
 
+	# Caller-provided (a non-file argument was discarded above):
+	# report a DWARF-less one and skip instead of silently switching
+	# kernels; auto-detected ones below are searched past.
+	local vmlinux_nodwarf=""
+	if [ -n "$vmlinux" ] && ! vmlinux_has_dwarf "$vmlinux" ; then
+		check_color_support
+		color_print ${RED} "No vmlinux with DWARF available: $vmlinux has none" >&2
+		echo "   skip: no vmlinux with DWARF available" >&2
+		exit 2
+	fi
+
 	if [ -z "$vmlinux" ] ; then
 		vmlinux=$(pahole --running_kernel_vmlinux 2>/dev/null)
+		if [ -n "$vmlinux" ] && ! vmlinux_has_dwarf "$vmlinux" ; then
+			[ -n "$vmlinux_nodwarf" ] || vmlinux_nodwarf=$vmlinux
+			vmlinux=""
+		fi
 		if [ -z "$vmlinux" ] ; then
 			# No vmlinux matching the running kernel, so try to find
 			# any vmlinux to run the tests, most tests don't need it
@@ -134,7 +177,12 @@ get_vmlinux()
 			vmlinux=$(find_vmlinux)
 			if [ -z "$vmlinux" ] ; then
 				check_color_support
-				color_print ${RED} "Please specify a vmlinux file to operate on" >&2
+				if [ -n "$vmlinux_nodwarf" ] ; then
+					color_print ${RED} "No vmlinux with DWARF available: $vmlinux_nodwarf has none" >&2
+					echo "   skip: no vmlinux with DWARF available" >&2
+				else
+					color_print ${RED} "Please specify a vmlinux file to operate on" >&2
+				fi
 				exit 2
 			fi
 		fi

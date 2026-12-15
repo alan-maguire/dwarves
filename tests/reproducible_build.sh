@@ -46,23 +46,46 @@ for threads in $thread_list ; do
 	verbose_log "$threads threads encoding"
 	pahole -j$threads --btf_features=default,reproducible_build --btf_encode_detached=$outdir/vmlinux.btf.parallel.reproducible $vmlinux &
 	pahole=$!
-	# Wait for threads to start, then count via /proc/$pid/task.
-	# Using /proc instead of 'ps -L -p $pid' to avoid ps output
-	# parsing ambiguity.
-	sleep 1s
-	nr_threads_started=$(ls /proc/$pahole/task 2>/dev/null | wc -l)
-	nr_threads_started=$((nr_threads_started - 1)) # subtract main thread
 
 	expected_threads=$threads
 	[ $merged_cus = 1 ] && expected_threads=0
 
-	if [ $expected_threads != $nr_threads_started ] ; then
-		error_log "ERROR: pahole asked to start $threads encoding threads, expected $expected_threads, started $nr_threads_started"
-		test_fail
-	fi
+	# The worker threads appear after an initial serial CU scan,
+	# which takes longer than a second on slow hosts (measured ~2s
+	# idle on a VisionFive 2, more under parallel test load), so
+	# poll for them instead of sampling once after a fixed sleep.
+	# Count via /proc/$pid/task, using /proc instead of 'ps -L -p
+	# $pid' to avoid ps output parsing ambiguity.
+	nr_threads_started=0
+	for try in $(seq 1 60) ; do
+		[ -d /proc/$pahole/task ] || break
+		nr_threads_started=$(ls /proc/$pahole/task 2>/dev/null | wc -l)
+		nr_threads_started=$((nr_threads_started - 1)) # subtract main thread
+		[ $nr_threads_started = $expected_threads ] && break
+		sleep 1
+	done
 
-	verbose_log "$nr_threads_started threads started"
-	wait $pahole
+	# Exited before sampling (small input, fast host)? Count is
+	# stale: reap it and judge by exit status.  On a mismatch kill
+	# and reap first, so cleanup cannot delete $outdir under it.
+	if [ ! -d /proc/$pahole/task ] ; then
+		wait $pahole
+		pahole_rc=$?
+		if [ $pahole_rc != 0 ] ; then
+			error_log "ERROR: pahole -j$threads exited with status $pahole_rc"
+			test_fail
+		fi
+		verbose_log "pahole -j$threads exited before $expected_threads worker threads could be sampled; skipping the thread count check"
+	else
+		if [ $expected_threads != $nr_threads_started ] ; then
+			kill $pahole
+			wait $pahole
+			error_log "ERROR: pahole asked to start $threads encoding threads, expected $expected_threads, started $nr_threads_started"
+			test_fail
+		fi
+		verbose_log "$nr_threads_started threads started"
+		wait $pahole
+	fi
 	rm -f $outdir/bpftool.output.vmlinux.btf.parallel.reproducible
 	bpftool btf dump file $outdir/vmlinux.btf.parallel.reproducible > $outdir/bpftool.output.vmlinux.btf.parallel.reproducible
 	verbose_log "diff from serial encoding:"
